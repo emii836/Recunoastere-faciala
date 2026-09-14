@@ -1,94 +1,134 @@
 clc; clear; close all;
-disp('🎥 Recunoastere faciala in timp real');
+disp(' Sistem inteligent MATLAB + Arduino (IoT + Face Recognition)');
 
-% Initializare cameră și port serial
-cam = webcam;
-arduino = serialport("COM3", 9600); 
-pause(2); 
 
-% Capturam imaginea
-imgTest = snapshot(cam);
-imshow(imgTest); title('Imagine capturata');
-pause(1);
+NUM_FRAMES = 10;
+MIN_CONFIDENCE = 60;
 
-% Extragem caracteristici
-imgTestGray = imresize(rgb2gray(imgTest), [64 64]);
-featuresTest = getFeatures(imgTestGray);
+AUTHORIZED_USERS = [
+    "child-817373_640"
+    "18-11-04CLA_2833v"
+    "utilizator"
+    "portret_autorizat"
+]; % o mica baza de date 
 
-% Incarcam modelul de recunoastere
+
+cam = webcam; %initializare camera
+
+arduino = serialport("COM5", 9600); %deschidere port de comunicare
+pause(2);
+
+faceDetector = vision.CascadeObjectDetector(); % captare imagine
 load('modelRecunoastere.mat', 'model');
-predictedName = predict(model, featuresTest);
 
-% Afisam rezultatul pe ecran
-title(['✅ Recunoscut: ', char(predictedName)]);
-disp(['✅ Fata recunoscuta: ', char(predictedName)]);
+figure;
+accessGranted = false; % se pleaca cu premiza ca nu este recunoscut utilizatorul(logica inversa)
 
-% Trimitem comenzi către Arduino
-if   strcmp(char(predictedName), 'child-817373_640')  || strcmp(char(predictedName), '18-11-04CLA_2833v') || strcmp(char(predictedName), 'utilizator') || strcmp(char(predictedName), 'portret_autorizat') 
-    
-    writeline(arduino, "LIGHT_ON");      % Aprinde LED-urile
-     numSamples = 20;  % cate citiri face de la senzorul 
-    tempVals = zeros(1, numSamples);
-    humVals = zeros(1, numSamples);
+accessLog = 'log_acces.txt'; %inregistrare istoric intr-un fisier anexa al proiectului
 
-    figure;
-    for i = 1:numSamples
-        writeline(arduino, "READ_SENSOR");  % trimitem comanda
-        pause(1);  % asteptam raspunsul
+% faza de recunoastere faciala
+while ~accessGranted
 
-        if arduino.NumBytesAvailable > 0
-            data = readline(arduino);
-            disp(['📡 Raspuns de la Arduino: ', data]);
+    votes = strings(1, NUM_FRAMES);
 
-            % Extragem temperatura si umiditatea
-            tokens = regexp(data, 'T=(\d+\.?\d*);H=(\d+\.?\d*)', 'tokens');
-            if ~isempty(tokens)
-                temp = str2double(tokens{1}{1});
-                hum = str2double(tokens{1}{2});
+    disp(' Analiza faciala...');
 
-                tempVals(i) = temp;
-                humVals(i) = hum;
+    for i = 1:NUM_FRAMES
 
-                % Afisam graficul în timp real
-                subplot(2,1,1);
-                plot(tempVals(1:i), 'r-o');
-                title('📈 Temperatură [°C]');
-                ylabel('°C'); grid on;
+        img = snapshot(cam);
+        bbox = step(faceDetector, img);
 
-                subplot(2,1,2);
-                plot(humVals(1:i), 'b-o');
-                title('📈 Umiditate [%]');
-                ylabel('%'); grid on;
-                xlabel('Citire');
-            end
+        imshow(img); drawnow;
+
+        if ~isempty(bbox)
+
+            face = imcrop(img, bbox(1,:));
+            face = imresize(rgb2gray(face), [64 64]);
+
+            features = getFeatures(face);
+
+            votes(i) = string(predict(model, features));
+
+        else
+            votes(i) = "none";
+        end
+
+        pause(0.15);
+    end
+
+    votes(votes=="none") = [];
+
+    if isempty(votes)
+        continue;
+    end
+
+    %% vot majoritar
+    uniqueLabels = unique(votes);
+    counts = zeros(size(uniqueLabels));
+
+    for k = 1:numel(uniqueLabels)
+        counts(k) = sum(votes == uniqueLabels(k));
+    end
+
+    [count, idx] = max(counts);
+    winner = uniqueLabels(idx);
+
+    confidence = count / NUM_FRAMES * 100;
+
+    disp(['', winner, ' | ', num2str(confidence), '%']);
+
+    %% DECIZIE
+    if confidence >= MIN_CONFIDENCE && any(winner == AUTHORIZED_USERS)
+
+        accessGranted = true;
+
+        disp(' ACCES PERMIS');
+
+        % LOG
+        fid = fopen(accessLog,'a');
+        fprintf(fid,'ACCES PERMIS %s | %s\n', winner, datestr(now));
+        fclose(fid);
+
+        % ALERTA
+        beep;
+
+    else
+
+        disp(' ACCES RESPINS');
+        beep;
+    end
+end
+
+
+%  prelucrarea datelor de la modulul senzor dht11
+disp(' Pornire citire senzori Arduino...');
+numSamples = 20;
+tempVals = zeros(1,numSamples);
+humVals  = zeros(1,numSamples);
+figure;
+for i = 1:numSamples
+    writeline(arduino,"READ_SENSOR");
+    pause(1);
+    if arduino.NumBytesAvailable > 0
+        data = readline(arduino);
+        disp(['Arduino: ', data]);
+        tokens = regexp(data,'T=(\d+\.?\d*);H=(\d+\.?\d*)','tokens');
+        if ~isempty(tokens)
+            tempVals(i) = str2double(tokens{1}{1});
+            humVals(i)  = str2double(tokens{1}{2});
+            subplot(2,1,1);
+            plot(tempVals(1:i),'-o');
+            title('Temperatura');
+            ylabel('°C'); grid on;
+            subplot(2,1,2);
+            plot(humVals(1:i),'-o');
+            title('Umiditate');
+            ylabel('%'); grid on;
         end
     end
-
-else 
-    if   strcmp(char(predictedName), 'black') 
-     disp('❌ Acces interzis: fata nu este recunoscută.');
-    writeline(arduino, "LOCK");   % Trimite comanda pentru a menține usa încuiată / LED stins
-    title('❌ Acces interzis - față necunoscută');
-    return; % Iesire din script – nu continuam cu citirea senzorilor
-    
-    end
-end
-if  strcmp(char(predictedName), 'child-817373_640') || strcmp(char(predictedName), 'portret_autorizat')
-    disp('Buna, Emii');
 end
 
+disp(' Sistem finalizat');
 
-% Curățare resurse
-pause(1);
+% cleanup
 clear cam arduino;
-
-% Functie pentru extragerea caracteristicilor imaginii
-function features = getFeatures(imgGray)
-    imgGray = double(imgGray);
-    meanVal = mean(imgGray(:));
-    stdVal = std(imgGray(:));
-    dctCoeffs = dct2(imgGray);
-    dctLowFreq = dctCoeffs(1:8, 1:8);
-    dctVector = dctLowFreq(:)';
-    features = [meanVal, stdVal, dctVector];
-end
